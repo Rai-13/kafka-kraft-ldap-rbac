@@ -1,0 +1,391 @@
+version: '3.8'
+
+# ═══════════════════════════════════════════════════════════════════════
+#  Confluent KRaft 3-Broker Cluster + LDAP/AD RBAC
+#  ─ No ZooKeeper
+#  ─ Each node: PROCESS_ROLES=broker,controller  (combined mode)
+#  ─ Quorum: broker1:9094, broker2:9095, broker3:9096
+#  ─ Replication factor: 3   min.insync.replicas: 2
+#  ─ LDAP auth via MDS on broker1:8090
+#  ─ Admin group  → SystemAdmin
+#  ─ Dev group    → DeveloperRead + DeveloperWrite (scoped)
+# ═══════════════════════════════════════════════════════════════════════
+
+x-broker-common: &broker-common
+  image: confluentinc/cp-server:7.5.0
+  depends_on:
+    - openldap
+  networks:
+    - kraft-net
+
+services:
+
+  # ─────────────────────────────────────────────────────────────────────
+  #  OPENLDAP
+  # ─────────────────────────────────────────────────────────────────────
+  openldap:
+    image: osixia/openldap:1.5.0
+    container_name: openldap
+    hostname: openldap
+    environment:
+      LDAP_ORGANISATION: "Company"
+      LDAP_DOMAIN: "company.com"
+      LDAP_BASE_DN: "dc=company,dc=com"
+      LDAP_ADMIN_PASSWORD: "LdapAdmin@123"
+      LDAP_READONLY_USER: "true"
+      LDAP_READONLY_USER_USERNAME: "readonly"
+      LDAP_READONLY_USER_PASSWORD: "ReadOnly@123"
+      LDAP_TLS: "false"
+    volumes:
+      - ldap-data:/var/lib/ldap
+      - ldap-config:/etc/ldap/slapd.d
+      - ./ldap/bootstrap.ldif:/container/service/slapd/assets/config/bootstrap/ldif/custom/bootstrap.ldif
+    ports:
+      - "389:389"
+      - "636:636"
+    networks:
+      - kraft-net
+    command: ["--copy-service", "--loglevel", "warning"]
+    healthcheck:
+      test: ["CMD", "ldapsearch", "-x", "-H", "ldap://localhost:389",
+             "-D", "cn=admin,dc=company,dc=com",
+             "-w", "LdapAdmin@123", "-b", "dc=company,dc=com"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  # ─────────────────────────────────────────────────────────────────────
+  #  PHPLDAPADMIN  →  http://localhost:8080
+  # ─────────────────────────────────────────────────────────────────────
+  phpldapadmin:
+    image: osixia/phpldapadmin:0.9.0
+    container_name: phpldapadmin
+    environment:
+      PHPLDAPADMIN_LDAP_HOSTS: "openldap"
+      PHPLDAPADMIN_HTTPS: "false"
+    ports:
+      - "8080:80"
+    depends_on:
+      openldap:
+        condition: service_healthy
+    networks:
+      - kraft-net
+
+  # ─────────────────────────────────────────────────────────────────────
+  #  BROKER 1  —  combined broker + controller
+  #  External SASL port : 9093
+  #  Controller port    : 9094
+  #  MDS REST API       : 8090
+  # ─────────────────────────────────────────────────────────────────────
+  broker1:
+    <<: *broker-common
+    container_name: broker1
+    hostname: broker1
+    ports:
+      - "9092:9092"   # PLAINTEXT (internal)
+      - "9093:9093"   # SASL_PLAINTEXT (clients)
+      - "9094:9094"   # KRaft controller
+      - "8090:8090"   # MDS REST API
+    environment:
+      # ── KRaft ──────────────────────────────────────────────────────
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: 'broker,controller'
+      KAFKA_CONTROLLER_QUORUM_VOTERS: '1@broker1:9094,2@broker2:9095,3@broker3:9096'
+      CLUSTER_ID: 'MkU3OEVBNTcwNTJENDM2Qg'
+
+      # ── Listeners ──────────────────────────────────────────────────
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,SASL_PLAINTEXT:SASL_PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_LISTENERS: PLAINTEXT://broker1:9092,SASL_PLAINTEXT://0.0.0.0:9093,CONTROLLER://broker1:9094
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://broker1:9092,SASL_PLAINTEXT://localhost:9093
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+
+      # ── SASL ───────────────────────────────────────────────────────
+      KAFKA_SASL_ENABLED_MECHANISMS: PLAIN
+      KAFKA_SASL_MECHANISM_INTER_BROKER_PROTOCOL: PLAIN
+      KAFKA_LISTENER_NAME_SASL_PLAINTEXT_PLAIN_SASL_JAAS_CONFIG: |
+        org.apache.kafka.common.security.plain.PlainLoginModule required
+        username="admin" password="admin-secret"
+        user_admin="admin-secret"
+        user_kafka-admin="Admin@1234"
+        user_dev-alice="Dev@1234";
+
+      # ── MDS ────────────────────────────────────────────────────────
+      KAFKA_CONFLUENT_METADATA_SERVER_AUTHENTICATION_METHOD: BEARER
+      KAFKA_CONFLUENT_METADATA_SERVER_LISTENERS: http://0.0.0.0:8090
+      KAFKA_CONFLUENT_METADATA_SERVER_ADVERTISED_LISTENERS: http://broker1:8090
+      KAFKA_CONFLUENT_METADATA_SERVER_TOKEN_KEY_PATH: /tmp/conf/mds-keypair.pem
+      KAFKA_CONFLUENT_METADATA_SERVER_PUBLIC_KEY_PATH: /tmp/conf/mds-public.pem
+
+      # ── LDAP ───────────────────────────────────────────────────────
+      KAFKA_LDAP_JAVA_NAMING_PROVIDER_URL: "ldap://openldap:389"
+      KAFKA_LDAP_JAVA_NAMING_SECURITY_AUTHENTICATION: "simple"
+      KAFKA_LDAP_JAVA_NAMING_SECURITY_PRINCIPAL: "cn=admin,dc=company,dc=com"
+      KAFKA_LDAP_JAVA_NAMING_SECURITY_CREDENTIALS: "LdapAdmin@123"
+      KAFKA_LDAP_USER_SEARCH_BASE: "ou=users,dc=company,dc=com"
+      KAFKA_LDAP_USER_NAME_ATTRIBUTE: "cn"
+      KAFKA_LDAP_USER_OBJECT_CLASS: "inetOrgPerson"
+      KAFKA_LDAP_USER_MEMBEROF_ATTRIBUTE: "memberOf"
+      KAFKA_LDAP_GROUP_SEARCH_BASE: "ou=groups,dc=company,dc=com"
+      KAFKA_LDAP_GROUP_NAME_ATTRIBUTE: "cn"
+      KAFKA_LDAP_GROUP_OBJECT_CLASS: "groupOfNames"
+      KAFKA_LDAP_GROUP_MEMBER_ATTRIBUTE: "member"
+      KAFKA_LDAP_REFRESH_INTERVAL_MS: 30000
+
+      # ── Authorizer ─────────────────────────────────────────────────
+      KAFKA_AUTHORIZER_CLASS_NAME: io.confluent.kafka.security.authorizer.ConfluentServerAuthorizer
+      KAFKA_CONFLUENT_AUTHORIZER_ACCESS_RULE_PROVIDERS: CONFLUENT   # NO ZK_ACL in KRaft
+      KAFKA_SUPER_USERS: "User:ANONYMOUS;User:admin;User:kafka-admin"
+      KAFKA_ALLOW_EVERYONE_IF_NO_ACL_FOUND: "false"
+
+      # ── Replication (3 brokers → RF=3 works) ───────────────────────
+      KAFKA_DEFAULT_REPLICATION_FACTOR: 3
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 3
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 3
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 2
+      KAFKA_MIN_INSYNC_REPLICAS: 2
+
+      # ── MDS internal topic RF fix (was crashing with RF=3 on 1 node) ──
+      KAFKA_CONFLUENT_METADATA_SERVER_TOPIC_REPLICAS: 3
+      KAFKA_CONFLUENT_SECURITY_EVENT_LOGGER_EXPORTER_KAFKA_TOPIC_REPLICAS: 3
+
+      # ── Other ──────────────────────────────────────────────────────
+      KAFKA_LOG_RETENTION_HOURS: 168
+      KAFKA_NUM_PARTITIONS: 3
+      KAFKA_OPTS: "-Djava.security.auth.login.config=/etc/kafka/jaas/kafka_server_jaas.conf"
+      KAFKA_METRIC_REPORTERS: ""
+      KAFKA_CONFLUENT_SUPPORT_METRICS_ENABLE: "false"
+      KAFKA_CONFLUENT_TELEMETRY_ENABLED: "false"
+
+    volumes:
+      - ./kafka/jaas/kafka_server_jaas.conf:/etc/kafka/jaas/kafka_server_jaas.conf
+      - ./certs:/tmp/conf
+      - kafka-data-1:/var/lib/kafka/data
+
+  # ─────────────────────────────────────────────────────────────────────
+  #  BROKER 2  —  combined broker + controller
+  #  Controller port : 9095
+  # ─────────────────────────────────────────────────────────────────────
+  broker2:
+    <<: *broker-common
+    container_name: broker2
+    hostname: broker2
+    ports:
+      - "9192:9092"   # PLAINTEXT (internal, host-mapped)
+      - "9193:9093"   # SASL_PLAINTEXT (clients, host-mapped)
+      - "9095:9095"   # KRaft controller
+      - "8091:8091"   # MDS REST API
+    environment:
+      # ── KRaft ──────────────────────────────────────────────────────
+      KAFKA_NODE_ID: 2
+      KAFKA_PROCESS_ROLES: 'broker,controller'
+      KAFKA_CONTROLLER_QUORUM_VOTERS: '1@broker1:9094,2@broker2:9095,3@broker3:9096'
+      CLUSTER_ID: 'MkU3OEVBNTcwNTJENDM2Qg'
+
+      # ── Listeners ──────────────────────────────────────────────────
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,SASL_PLAINTEXT:SASL_PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_LISTENERS: PLAINTEXT://broker2:9092,SASL_PLAINTEXT://0.0.0.0:9093,CONTROLLER://broker2:9095
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://broker2:9092,SASL_PLAINTEXT://localhost:9193
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+
+      # ── SASL ───────────────────────────────────────────────────────
+      KAFKA_SASL_ENABLED_MECHANISMS: PLAIN
+      KAFKA_SASL_MECHANISM_INTER_BROKER_PROTOCOL: PLAIN
+      KAFKA_LISTENER_NAME_SASL_PLAINTEXT_PLAIN_SASL_JAAS_CONFIG: |
+        org.apache.kafka.common.security.plain.PlainLoginModule required
+        username="admin" password="admin-secret"
+        user_admin="admin-secret"
+        user_kafka-admin="Admin@1234"
+        user_dev-alice="Dev@1234";
+
+      # ── MDS (broker2 points to broker1's MDS for token validation) ──
+      KAFKA_CONFLUENT_METADATA_SERVER_AUTHENTICATION_METHOD: BEARER
+      KAFKA_CONFLUENT_METADATA_SERVER_LISTENERS: http://0.0.0.0:8091
+      KAFKA_CONFLUENT_METADATA_SERVER_ADVERTISED_LISTENERS: http://broker2:8091
+      KAFKA_CONFLUENT_METADATA_SERVER_TOKEN_KEY_PATH: /tmp/conf/mds-keypair.pem
+      KAFKA_CONFLUENT_METADATA_SERVER_PUBLIC_KEY_PATH: /tmp/conf/mds-public.pem
+
+      # ── LDAP ───────────────────────────────────────────────────────
+      KAFKA_LDAP_JAVA_NAMING_PROVIDER_URL: "ldap://openldap:389"
+      KAFKA_LDAP_JAVA_NAMING_SECURITY_AUTHENTICATION: "simple"
+      KAFKA_LDAP_JAVA_NAMING_SECURITY_PRINCIPAL: "cn=admin,dc=company,dc=com"
+      KAFKA_LDAP_JAVA_NAMING_SECURITY_CREDENTIALS: "LdapAdmin@123"
+      KAFKA_LDAP_USER_SEARCH_BASE: "ou=users,dc=company,dc=com"
+      KAFKA_LDAP_USER_NAME_ATTRIBUTE: "cn"
+      KAFKA_LDAP_USER_OBJECT_CLASS: "inetOrgPerson"
+      KAFKA_LDAP_USER_MEMBEROF_ATTRIBUTE: "memberOf"
+      KAFKA_LDAP_GROUP_SEARCH_BASE: "ou=groups,dc=company,dc=com"
+      KAFKA_LDAP_GROUP_NAME_ATTRIBUTE: "cn"
+      KAFKA_LDAP_GROUP_OBJECT_CLASS: "groupOfNames"
+      KAFKA_LDAP_GROUP_MEMBER_ATTRIBUTE: "member"
+      KAFKA_LDAP_REFRESH_INTERVAL_MS: 30000
+
+      # ── Authorizer ─────────────────────────────────────────────────
+      KAFKA_AUTHORIZER_CLASS_NAME: io.confluent.kafka.security.authorizer.ConfluentServerAuthorizer
+      KAFKA_CONFLUENT_AUTHORIZER_ACCESS_RULE_PROVIDERS: CONFLUENT
+      KAFKA_SUPER_USERS: "User:ANONYMOUS;User:admin;User:kafka-admin"
+      KAFKA_ALLOW_EVERYONE_IF_NO_ACL_FOUND: "false"
+
+      # ── Replication ────────────────────────────────────────────────
+      KAFKA_DEFAULT_REPLICATION_FACTOR: 3
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 3
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 3
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 2
+      KAFKA_MIN_INSYNC_REPLICAS: 2
+      KAFKA_CONFLUENT_METADATA_SERVER_TOPIC_REPLICAS: 3
+      KAFKA_CONFLUENT_SECURITY_EVENT_LOGGER_EXPORTER_KAFKA_TOPIC_REPLICAS: 3
+
+      # ── Other ──────────────────────────────────────────────────────
+      KAFKA_LOG_RETENTION_HOURS: 168
+      KAFKA_NUM_PARTITIONS: 3
+      KAFKA_OPTS: "-Djava.security.auth.login.config=/etc/kafka/jaas/kafka_server_jaas.conf"
+      KAFKA_METRIC_REPORTERS: ""
+      KAFKA_CONFLUENT_SUPPORT_METRICS_ENABLE: "false"
+      KAFKA_CONFLUENT_TELEMETRY_ENABLED: "false"
+
+    volumes:
+      - ./kafka/jaas/kafka_server_jaas.conf:/etc/kafka/jaas/kafka_server_jaas.conf
+      - ./certs:/tmp/conf
+      - kafka-data-2:/var/lib/kafka/data
+
+  # ─────────────────────────────────────────────────────────────────────
+  #  BROKER 3  —  combined broker + controller
+  #  Controller port : 9096
+  # ─────────────────────────────────────────────────────────────────────
+  broker3:
+    <<: *broker-common
+    container_name: broker3
+    hostname: broker3
+    ports:
+      - "9292:9092"   # PLAINTEXT (internal, host-mapped)
+      - "9293:9093"   # SASL_PLAINTEXT (clients, host-mapped)
+      - "9096:9096"   # KRaft controller
+      - "8092:8092"   # MDS REST API
+    environment:
+      # ── KRaft ──────────────────────────────────────────────────────
+      KAFKA_NODE_ID: 3
+      KAFKA_PROCESS_ROLES: 'broker,controller'
+      KAFKA_CONTROLLER_QUORUM_VOTERS: '1@broker1:9094,2@broker2:9095,3@broker3:9096'
+      CLUSTER_ID: 'MkU3OEVBNTcwNTJENDM2Qg'
+
+      # ── Listeners ──────────────────────────────────────────────────
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,SASL_PLAINTEXT:SASL_PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_LISTENERS: PLAINTEXT://broker3:9092,SASL_PLAINTEXT://0.0.0.0:9093,CONTROLLER://broker3:9096
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://broker3:9092,SASL_PLAINTEXT://localhost:9293
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+
+      # ── SASL ───────────────────────────────────────────────────────
+      KAFKA_SASL_ENABLED_MECHANISMS: PLAIN
+      KAFKA_SASL_MECHANISM_INTER_BROKER_PROTOCOL: PLAIN
+      KAFKA_LISTENER_NAME_SASL_PLAINTEXT_PLAIN_SASL_JAAS_CONFIG: |
+        org.apache.kafka.common.security.plain.PlainLoginModule required
+        username="admin" password="admin-secret"
+        user_admin="admin-secret"
+        user_kafka-admin="Admin@1234"
+        user_dev-alice="Dev@1234";
+
+      # ── MDS ────────────────────────────────────────────────────────
+      KAFKA_CONFLUENT_METADATA_SERVER_AUTHENTICATION_METHOD: BEARER
+      KAFKA_CONFLUENT_METADATA_SERVER_LISTENERS: http://0.0.0.0:8092
+      KAFKA_CONFLUENT_METADATA_SERVER_ADVERTISED_LISTENERS: http://broker3:8092
+      KAFKA_CONFLUENT_METADATA_SERVER_TOKEN_KEY_PATH: /tmp/conf/mds-keypair.pem
+      KAFKA_CONFLUENT_METADATA_SERVER_PUBLIC_KEY_PATH: /tmp/conf/mds-public.pem
+
+      # ── LDAP ───────────────────────────────────────────────────────
+      KAFKA_LDAP_JAVA_NAMING_PROVIDER_URL: "ldap://openldap:389"
+      KAFKA_LDAP_JAVA_NAMING_SECURITY_AUTHENTICATION: "simple"
+      KAFKA_LDAP_JAVA_NAMING_SECURITY_PRINCIPAL: "cn=admin,dc=company,dc=com"
+      KAFKA_LDAP_JAVA_NAMING_SECURITY_CREDENTIALS: "LdapAdmin@123"
+      KAFKA_LDAP_USER_SEARCH_BASE: "ou=users,dc=company,dc=com"
+      KAFKA_LDAP_USER_NAME_ATTRIBUTE: "cn"
+      KAFKA_LDAP_USER_OBJECT_CLASS: "inetOrgPerson"
+      KAFKA_LDAP_USER_MEMBEROF_ATTRIBUTE: "memberOf"
+      KAFKA_LDAP_GROUP_SEARCH_BASE: "ou=groups,dc=company,dc=com"
+      KAFKA_LDAP_GROUP_NAME_ATTRIBUTE: "cn"
+      KAFKA_LDAP_GROUP_OBJECT_CLASS: "groupOfNames"
+      KAFKA_LDAP_GROUP_MEMBER_ATTRIBUTE: "member"
+      KAFKA_LDAP_REFRESH_INTERVAL_MS: 30000
+
+      # ── Authorizer ─────────────────────────────────────────────────
+      KAFKA_AUTHORIZER_CLASS_NAME: io.confluent.kafka.security.authorizer.ConfluentServerAuthorizer
+      KAFKA_CONFLUENT_AUTHORIZER_ACCESS_RULE_PROVIDERS: CONFLUENT
+      KAFKA_SUPER_USERS: "User:ANONYMOUS;User:admin;User:kafka-admin"
+      KAFKA_ALLOW_EVERYONE_IF_NO_ACL_FOUND: "false"
+
+      # ── Replication ────────────────────────────────────────────────
+      KAFKA_DEFAULT_REPLICATION_FACTOR: 3
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 3
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 3
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 2
+      KAFKA_MIN_INSYNC_REPLICAS: 2
+      KAFKA_CONFLUENT_METADATA_SERVER_TOPIC_REPLICAS: 3
+      KAFKA_CONFLUENT_SECURITY_EVENT_LOGGER_EXPORTER_KAFKA_TOPIC_REPLICAS: 3
+
+      # ── Other ──────────────────────────────────────────────────────
+      KAFKA_LOG_RETENTION_HOURS: 168
+      KAFKA_NUM_PARTITIONS: 3
+      KAFKA_OPTS: "-Djava.security.auth.login.config=/etc/kafka/jaas/kafka_server_jaas.conf"
+      KAFKA_METRIC_REPORTERS: ""
+      KAFKA_CONFLUENT_SUPPORT_METRICS_ENABLE: "false"
+      KAFKA_CONFLUENT_TELEMETRY_ENABLED: "false"
+
+    volumes:
+      - ./kafka/jaas/kafka_server_jaas.conf:/etc/kafka/jaas/kafka_server_jaas.conf
+      - ./certs:/tmp/conf
+      - kafka-data-3:/var/lib/kafka/data
+
+  # ─────────────────────────────────────────────────────────────────────
+  #  SCHEMA REGISTRY  →  http://localhost:8081
+  # ─────────────────────────────────────────────────────────────────────
+  schema-registry:
+    image: confluentinc/cp-schema-registry:7.5.0
+    container_name: schema-registry
+    depends_on:
+      - broker1
+    ports:
+      - "8081:8081"
+    environment:
+      SCHEMA_REGISTRY_HOST_NAME: schema-registry
+      # point at all 3 brokers for HA
+      SCHEMA_REGISTRY_KAFKASTORE_BOOTSTRAP_SERVERS: 'broker1:9092,broker2:9092,broker3:9092'
+      SCHEMA_REGISTRY_LISTENERS: http://0.0.0.0:8081
+    networks:
+      - kraft-net
+
+  # ─────────────────────────────────────────────────────────────────────
+  #  CONTROL CENTER  →  http://localhost:9021
+  # ─────────────────────────────────────────────────────────────────────
+  control-center:
+    image: confluentinc/cp-enterprise-control-center:7.5.0
+    container_name: control-center
+    depends_on:
+      - broker1
+      - schema-registry
+    ports:
+      - "9021:9021"
+    environment:
+      # point at all 3 brokers
+      CONTROL_CENTER_BOOTSTRAP_SERVERS: 'broker1:9092,broker2:9092,broker3:9092'
+      CONTROL_CENTER_SCHEMA_REGISTRY_URL: "http://schema-registry:8081"
+      CONTROL_CENTER_REPLICATION_FACTOR: 3
+      CONTROL_CENTER_INTERNAL_TOPICS_PARTITIONS: 1
+      CONTROL_CENTER_MONITORING_INTERCEPTOR_TOPIC_REPLICATION: 3
+      CONTROL_CENTER_STREAMS_NUM_STREAM_THREADS: 1
+      CONTROL_CENTER_CONFLUENT_METADATA_URL: http://broker1:8090
+      CONTROL_CENTER_CONFLUENT_METADATA_BASIC_AUTH_USER_INFO: "kafka-admin:Admin@1234"
+    networks:
+      - kraft-net
+
+# ─────────────────────────────────────────────────────────────────────
+networks:
+  kraft-net:
+    driver: bridge
+
+volumes:
+  ldap-data:
+  ldap-config:
+  kafka-data-1:
+  kafka-data-2:
+  kafka-data-3:
