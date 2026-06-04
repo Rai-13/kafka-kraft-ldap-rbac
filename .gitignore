@@ -1,1 +1,18 @@
-**.pem**
+# SSL Certificates & Keys
+certs/ssl/*.crt
+certs/ssl/*.csr
+certs/ssl/*.pem
+certs/ssl/*.key
+certs/ssl/*.srl
+
+# Java Keystores / Truststores
+certs/ssl/*.jks
+certs/ssl/*.p12
+certs/ssl/*.pfx
+
+# Generated SSL artifacts
+certs/ssl/*.der
+certs/ssl/*.cer
+
+# Optional: Ignore entire SSL directory
+# certs/ssl/

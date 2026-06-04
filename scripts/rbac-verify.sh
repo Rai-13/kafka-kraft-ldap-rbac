@@ -4,6 +4,9 @@ set -e
 echo "=== RBAC Verification ==="
 
 echo -e "\n1. Super Users (from docker-compose.yml):"  
+echo "   - User:controller1"
+echo "   - User:controller2"
+echo "   - User:controller3"
 echo "   - User:broker1"
 echo "   - User:broker2"
 echo "   - User:broker3"

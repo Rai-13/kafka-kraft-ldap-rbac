@@ -4,7 +4,8 @@ A production-ready proof-of-concept for Confluent Kafka with KRaft mode, LDAP au
 
 ## Architecture
 
-- **3 Kafka Brokers** (KRaft combined mode: broker + controller)
+- **3 Dedicated Controllers** (Nodes 1-3)
+- **3 Dedicated Brokers** (Nodes 4-6)
 - **OpenLDAP** for user/group management
 - **Confluent MDS** for RBAC token management
 - **SASL/PLAIN** authentication
@@ -41,7 +42,8 @@ chmod +x scripts/generate-certs.sh
 
 ### 3. Start the Cluster
 ```bash
-docker-compose up -d
+# Use -v if you are changing node IDs or architecture
+docker compose down -v && docker compose up -d
 ```
 
 ### 4. Wait for MDS to be Ready
@@ -99,9 +101,7 @@ docker exec broker1 kafka-topics --bootstrap-server localhost:9093 \
 docker exec -it broker1 kafka-console-producer \
   --bootstrap-server localhost:9093 \
   --topic app-events \
-  --producer-property sasl.mechanism=PLAIN \
-  --producer-property security.protocol=SASL_PLAINTEXT \
-  --producer-property 'sasl.jaas.config=org.apache.kafka.common.security.plain.PlainLoginModule required username="dev-alice" password="Dev@1234";'
+  --producer.config /tmp/dev-alice.properties
 ```
 
 ### Consume Messages (as dev-alice)

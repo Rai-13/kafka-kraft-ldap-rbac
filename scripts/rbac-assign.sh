@@ -2,7 +2,7 @@
 set -e
 
 MDS="https://localhost:8090"
-CA_CERT="../certs/ssl/snakeoil-ca-1.crt"
+CA_CERT="../certs/ssl/ca-cert.pem"
 USER="kafka-admin"
 PASS="Admin@1234"
 

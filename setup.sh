@@ -103,6 +103,9 @@ echo "════════════════════════�
 echo " Step 3: Generate component keystores"
 echo "════════════════════════════════════════"
 
+create_keystore "controller1"     "controller1"
+create_keystore "controller2"     "controller2"
+create_keystore "controller3"     "controller3"
 create_keystore "broker1"         "broker1"
 create_keystore "broker2"         "broker2"
 create_keystore "broker3"         "broker3"
@@ -124,7 +127,7 @@ echo " Step 5: Create credential files"
 echo "════════════════════════════════════════"
 
 # dub entrypoint requires these as FILES not inline passwords
-for NAME in broker1 broker2 broker3 schema-registry control-center; do
+for NAME in controller1 controller2 controller3 broker1 broker2 broker3 schema-registry control-center; do
   echo -n "${PASSWORD}" > certs/ssl/${NAME}_key_creds
   echo -n "${PASSWORD}" > certs/ssl/${NAME}_keystore_creds
   echo -n "${PASSWORD}" > certs/ssl/${NAME}_truststore_creds
