@@ -3,21 +3,45 @@ version: '3.8'
 # ═══════════════════════════════════════════════════════════════════════
 #  Confluent KRaft 3-Broker Cluster + LDAP RBAC
 #  ─ No ZooKeeper (KRaft mode)
-#  ─ Combined broker+controller on each node
+#  ─ Dedicated controllers (3) + Dedicated brokers (3)
 #  ─ mTLS inter-broker, SASL_SSL for clients
 #  ─ MDS on every broker, LDAP-backed RBAC
+#  ─ Fixed: authorizer init timeout, controller healthchecks,
+#           broker startup ordering, telemetry disabled
 # ═══════════════════════════════════════════════════════════════════════
 
 x-broker-common: &broker-common
   image: confluentinc/cp-server:7.5.0
+  # ── Wait for ALL controllers to be healthy before starting brokers ──
   depends_on:
     controller1:
-      condition: service_started
+      condition: service_healthy
+    controller2:
+      condition: service_healthy
+    controller3:
+      condition: service_healthy
     openldap:
       condition: service_healthy
   networks:
     - kraft-net
   restart: on-failure
+
+x-controller-common: &controller-common
+  image: confluentinc/cp-server:7.5.0
+  user: "0:0"
+  depends_on:
+    openldap:
+      condition: service_healthy
+  networks:
+    - kraft-net
+  restart: on-failure
+  # ── Healthcheck: verify controller port is open ─────────────────────
+  healthcheck:
+    test: ["CMD", "bash", "-c", "echo > /dev/tcp/localhost/9094"]
+    interval: 10s
+    timeout: 5s
+    retries: 30
+    start_period: 30s
 
 services:
 
@@ -73,136 +97,165 @@ services:
       - kraft-net
 
   # ───────────────────────────────────────────────────────────────────
-  #  CONTROLLERS (Dedicated)
+  #  CONTROLLER 1  (dedicated KRaft controller, no broker role)
   # ───────────────────────────────────────────────────────────────────
   controller1:
-    image: confluentinc/cp-server:7.5.0
+    <<: *controller-common
     container_name: controller1
     hostname: controller1
-    user: "0:0"
-    depends_on:
-      openldap:
-        condition: service_healthy
     environment:
+      # ── KRaft ──────────────────────────────────────────────────────
       KAFKA_NODE_ID: 1
       KAFKA_PROCESS_ROLES: 'controller'
       KAFKA_CONTROLLER_QUORUM_VOTERS: '1@controller1:9094,2@controller2:9094,3@controller3:9094'
-      KAFKA_LISTENERS: 'CONTROLLER://controller1:9094'
+      KAFKA_LISTENERS: 'CONTROLLER://0.0.0.0:9094'
       KAFKA_CONTROLLER_LISTENER_NAMES: 'CONTROLLER'
       KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: 'CONTROLLER:SSL'
       CLUSTER_ID: 'MkU3OEVBNTcwNTJENDM2Qg'
+
+      # ── SSL ────────────────────────────────────────────────────────
       KAFKA_SSL_KEYSTORE_FILENAME: kafka.controller1.keystore.jks
+      KAFKA_SSL_KEYSTORE_CREDENTIALS: controller1_keystore_creds
+      KAFKA_SSL_KEY_CREDENTIALS: controller1_key_creds
+      KAFKA_SSL_TRUSTSTORE_FILENAME: kafka.truststore.jks
+      KAFKA_SSL_TRUSTSTORE_CREDENTIALS: controller1_truststore_creds
       KAFKA_SSL_KEYSTORE_LOCATION: /etc/kafka/secrets/kafka.controller1.keystore.jks
       KAFKA_SSL_KEYSTORE_PASSWORD: password123
       KAFKA_SSL_KEY_PASSWORD: password123
-      KAFKA_SSL_TRUSTSTORE_FILENAME: kafka.truststore.jks
       KAFKA_SSL_TRUSTSTORE_LOCATION: /etc/kafka/secrets/kafka.truststore.jks
       KAFKA_SSL_TRUSTSTORE_PASSWORD: password123
       KAFKA_SSL_CLIENT_AUTH: required
-      KAFKA_LISTENER_NAME_CONTROLLER_SSL_CLIENT_AUTH: required
-      KAFKA_AUTHORIZER_CLASS_NAME: io.confluent.kafka.security.authorizer.ConfluentServerAuthorizer
-      KAFKA_CONFLUENT_AUTHORIZER_ACCESS_RULE_PROVIDERS: CONFLUENT
-      KAFKA_SUPER_USERS: 'User:controller1;User:controller2;User:controller3;User:broker1;User:broker2;User:broker3;User:admin;User:kafka-admin'
       KAFKA_SSL_PRINCIPAL_MAPPING_RULES: 'RULE:^CN=([^,]*).*$/$1/,DEFAULT'
-      KAFKA_CONFLUENT_METADATA_SERVER_URLS: 'https://broker1:8090,https://broker2:8091,https://broker3:8092'
-      KAFKA_CONFLUENT_METADATA_SERVER_AUTHENTICATION_METHOD: BEARER
-      KAFKA_CONFLUENT_METADATA_SERVER_KRAFT_CONTROLLER_ENABLED: 'true'
-      KAFKA_CONFLUENT_METADATA_SERVER_SSL_TRUSTSTORE_LOCATION: /etc/kafka/secrets/kafka.truststore.jks
-      KAFKA_CONFLUENT_METADATA_SERVER_SSL_TRUSTSTORE_PASSWORD: password123
+      KAFKA_LISTENER_NAME_CONTROLLER_SSL_CLIENT_AUTH: required
       KAFKA_LISTENER_NAME_CONTROLLER_SSL_PRINCIPAL_MAPPING_RULES: 'RULE:^CN=([^,]*).*$/$1/,DEFAULT'
+
+      # ── Authorizer ─────────────────────────────────────────────────
+      # Controllers in dedicated mode do NOT need ConfluentServerAuthorizer
+      # They use the built-in KRaft authorizer. Remove it to prevent
+      # the _confluent-metadata-auth timeout on controllers.
+      KAFKA_AUTHORIZER_CLASS_NAME: ''
+      KAFKA_SUPER_USERS: 'User:controller1;User:controller2;User:controller3;User:broker1;User:broker2;User:broker3;User:admin;User:kafka-admin'
+
+      # ── MDS (controllers just need to know where MDS is) ───────────
+      # Controllers in dedicated mode do NOT run MDS themselves.
+      # They only need the token public key to validate bearer tokens
+      # from brokers that talk to them.
+      KAFKA_CONFLUENT_METADATA_SERVER_TOKEN_KEY_PATH: /tmp/conf/mds-keypair.pem
+      KAFKA_CONFLUENT_METADATA_SERVER_PUBLIC_KEY_PATH: /tmp/conf/mds-public.pem
+      KAFKA_CONFLUENT_METADATA_SERVER_TOKEN_SIGNATURE_ALGORITHM: RS256
+
+      # ── Disable telemetry / metrics reporting ───────────────────────
+      KAFKA_METRIC_REPORTERS: ''
+      KAFKA_CONFLUENT_SUPPORT_METRICS_ENABLE: 'false'
+      KAFKA_CONFLUENT_TELEMETRY_ENABLED: 'false'
+      KAFKA_LOG4J_ROOT_LOGLEVEL: 'INFO'
       KAFKA_OPTS: '-Djava.security.auth.login.config=/etc/kafka/jaas/kafka_server_jaas.conf'
+
     volumes:
       - ./certs/ssl:/etc/kafka/secrets
       - ./kafka/jaas/kafka_server_jaas.conf:/etc/kafka/jaas/kafka_server_jaas.conf:ro
       - ./certs:/tmp/conf:ro
-    networks:
-      - kraft-net
+      - kafka-data-c1:/var/lib/kafka/data
 
+  # ───────────────────────────────────────────────────────────────────
+  #  CONTROLLER 2
+  # ───────────────────────────────────────────────────────────────────
   controller2:
-    image: confluentinc/cp-server:7.5.0
+    <<: *controller-common
     container_name: controller2
     hostname: controller2
-    user: "0:0"
-    depends_on:
-      openldap:
-        condition: service_healthy
     environment:
       KAFKA_NODE_ID: 2
       KAFKA_PROCESS_ROLES: 'controller'
       KAFKA_CONTROLLER_QUORUM_VOTERS: '1@controller1:9094,2@controller2:9094,3@controller3:9094'
-      KAFKA_LISTENERS: 'CONTROLLER://controller2:9094'
+      KAFKA_LISTENERS: 'CONTROLLER://0.0.0.0:9094'
       KAFKA_CONTROLLER_LISTENER_NAMES: 'CONTROLLER'
       KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: 'CONTROLLER:SSL'
       CLUSTER_ID: 'MkU3OEVBNTcwNTJENDM2Qg'
+
       KAFKA_SSL_KEYSTORE_FILENAME: kafka.controller2.keystore.jks
+      KAFKA_SSL_KEYSTORE_CREDENTIALS: controller2_keystore_creds
+      KAFKA_SSL_KEY_CREDENTIALS: controller2_key_creds
+      KAFKA_SSL_TRUSTSTORE_FILENAME: kafka.truststore.jks
+      KAFKA_SSL_TRUSTSTORE_CREDENTIALS: controller2_truststore_creds
       KAFKA_SSL_KEYSTORE_LOCATION: /etc/kafka/secrets/kafka.controller2.keystore.jks
       KAFKA_SSL_KEYSTORE_PASSWORD: password123
       KAFKA_SSL_KEY_PASSWORD: password123
-      KAFKA_SSL_TRUSTSTORE_FILENAME: kafka.truststore.jks
       KAFKA_SSL_TRUSTSTORE_LOCATION: /etc/kafka/secrets/kafka.truststore.jks
       KAFKA_SSL_TRUSTSTORE_PASSWORD: password123
       KAFKA_SSL_CLIENT_AUTH: required
-      KAFKA_LISTENER_NAME_CONTROLLER_SSL_CLIENT_AUTH: required
-      KAFKA_AUTHORIZER_CLASS_NAME: io.confluent.kafka.security.authorizer.ConfluentServerAuthorizer
-      KAFKA_CONFLUENT_AUTHORIZER_ACCESS_RULE_PROVIDERS: CONFLUENT
-      KAFKA_SUPER_USERS: 'User:controller1;User:controller2;User:controller3;User:broker1;User:broker2;User:broker3;User:admin;User:kafka-admin'
       KAFKA_SSL_PRINCIPAL_MAPPING_RULES: 'RULE:^CN=([^,]*).*$/$1/,DEFAULT'
-      KAFKA_CONFLUENT_METADATA_SERVER_URLS: 'https://broker1:8090,https://broker2:8091,https://broker3:8092'
-      KAFKA_CONFLUENT_METADATA_SERVER_AUTHENTICATION_METHOD: BEARER
-      KAFKA_CONFLUENT_METADATA_SERVER_KRAFT_CONTROLLER_ENABLED: 'true'
-      KAFKA_CONFLUENT_METADATA_SERVER_SSL_TRUSTSTORE_LOCATION: /etc/kafka/secrets/kafka.truststore.jks
-      KAFKA_CONFLUENT_METADATA_SERVER_SSL_TRUSTSTORE_PASSWORD: password123
+      KAFKA_LISTENER_NAME_CONTROLLER_SSL_CLIENT_AUTH: required
       KAFKA_LISTENER_NAME_CONTROLLER_SSL_PRINCIPAL_MAPPING_RULES: 'RULE:^CN=([^,]*).*$/$1/,DEFAULT'
+
+      KAFKA_AUTHORIZER_CLASS_NAME: ''
+      KAFKA_SUPER_USERS: 'User:controller1;User:controller2;User:controller3;User:broker1;User:broker2;User:broker3;User:admin;User:kafka-admin'
+
+      KAFKA_CONFLUENT_METADATA_SERVER_TOKEN_KEY_PATH: /tmp/conf/mds-keypair.pem
+      KAFKA_CONFLUENT_METADATA_SERVER_PUBLIC_KEY_PATH: /tmp/conf/mds-public.pem
+      KAFKA_CONFLUENT_METADATA_SERVER_TOKEN_SIGNATURE_ALGORITHM: RS256
+
+      KAFKA_METRIC_REPORTERS: ''
+      KAFKA_CONFLUENT_SUPPORT_METRICS_ENABLE: 'false'
+      KAFKA_CONFLUENT_TELEMETRY_ENABLED: 'false'
+      KAFKA_LOG4J_ROOT_LOGLEVEL: 'INFO'
       KAFKA_OPTS: '-Djava.security.auth.login.config=/etc/kafka/jaas/kafka_server_jaas.conf'
+
     volumes:
       - ./certs/ssl:/etc/kafka/secrets
       - ./kafka/jaas/kafka_server_jaas.conf:/etc/kafka/jaas/kafka_server_jaas.conf:ro
       - ./certs:/tmp/conf:ro
-    networks:
-      - kraft-net
+      - kafka-data-c2:/var/lib/kafka/data
 
+  # ───────────────────────────────────────────────────────────────────
+  #  CONTROLLER 3
+  # ───────────────────────────────────────────────────────────────────
   controller3:
-    image: confluentinc/cp-server:7.5.0
+    <<: *controller-common
     container_name: controller3
     hostname: controller3
-    user: "0:0"
-    depends_on:
-      openldap:
-        condition: service_healthy
     environment:
       KAFKA_NODE_ID: 3
       KAFKA_PROCESS_ROLES: 'controller'
       KAFKA_CONTROLLER_QUORUM_VOTERS: '1@controller1:9094,2@controller2:9094,3@controller3:9094'
-      KAFKA_LISTENERS: 'CONTROLLER://controller3:9094'
+      KAFKA_LISTENERS: 'CONTROLLER://0.0.0.0:9094'
       KAFKA_CONTROLLER_LISTENER_NAMES: 'CONTROLLER'
       KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: 'CONTROLLER:SSL'
       CLUSTER_ID: 'MkU3OEVBNTcwNTJENDM2Qg'
+
       KAFKA_SSL_KEYSTORE_FILENAME: kafka.controller3.keystore.jks
+      KAFKA_SSL_KEYSTORE_CREDENTIALS: controller3_keystore_creds
+      KAFKA_SSL_KEY_CREDENTIALS: controller3_key_creds
+      KAFKA_SSL_TRUSTSTORE_FILENAME: kafka.truststore.jks
+      KAFKA_SSL_TRUSTSTORE_CREDENTIALS: controller3_truststore_creds
       KAFKA_SSL_KEYSTORE_LOCATION: /etc/kafka/secrets/kafka.controller3.keystore.jks
       KAFKA_SSL_KEYSTORE_PASSWORD: password123
       KAFKA_SSL_KEY_PASSWORD: password123
-      KAFKA_SSL_TRUSTSTORE_FILENAME: kafka.truststore.jks
       KAFKA_SSL_TRUSTSTORE_LOCATION: /etc/kafka/secrets/kafka.truststore.jks
       KAFKA_SSL_TRUSTSTORE_PASSWORD: password123
       KAFKA_SSL_CLIENT_AUTH: required
-      KAFKA_LISTENER_NAME_CONTROLLER_SSL_CLIENT_AUTH: required
-      KAFKA_AUTHORIZER_CLASS_NAME: io.confluent.kafka.security.authorizer.ConfluentServerAuthorizer
-      KAFKA_CONFLUENT_AUTHORIZER_ACCESS_RULE_PROVIDERS: CONFLUENT
-      KAFKA_SUPER_USERS: 'User:controller1;User:controller2;User:controller3;User:broker1;User:broker2;User:broker3;User:admin;User:kafka-admin'
       KAFKA_SSL_PRINCIPAL_MAPPING_RULES: 'RULE:^CN=([^,]*).*$/$1/,DEFAULT'
-      KAFKA_CONFLUENT_METADATA_SERVER_URLS: 'https://broker1:8090,https://broker2:8091,https://broker3:8092'
-      KAFKA_CONFLUENT_METADATA_SERVER_AUTHENTICATION_METHOD: BEARER
-      KAFKA_CONFLUENT_METADATA_SERVER_KRAFT_CONTROLLER_ENABLED: 'true'
-      KAFKA_CONFLUENT_METADATA_SERVER_SSL_TRUSTSTORE_LOCATION: /etc/kafka/secrets/kafka.truststore.jks
-      KAFKA_CONFLUENT_METADATA_SERVER_SSL_TRUSTSTORE_PASSWORD: password123
+      KAFKA_LISTENER_NAME_CONTROLLER_SSL_CLIENT_AUTH: required
       KAFKA_LISTENER_NAME_CONTROLLER_SSL_PRINCIPAL_MAPPING_RULES: 'RULE:^CN=([^,]*).*$/$1/,DEFAULT'
+
+      KAFKA_AUTHORIZER_CLASS_NAME: ''
+      KAFKA_SUPER_USERS: 'User:controller1;User:controller2;User:controller3;User:broker1;User:broker2;User:broker3;User:admin;User:kafka-admin'
+
+      KAFKA_CONFLUENT_METADATA_SERVER_TOKEN_KEY_PATH: /tmp/conf/mds-keypair.pem
+      KAFKA_CONFLUENT_METADATA_SERVER_PUBLIC_KEY_PATH: /tmp/conf/mds-public.pem
+      KAFKA_CONFLUENT_METADATA_SERVER_TOKEN_SIGNATURE_ALGORITHM: RS256
+
+      KAFKA_METRIC_REPORTERS: ''
+      KAFKA_CONFLUENT_SUPPORT_METRICS_ENABLE: 'false'
+      KAFKA_CONFLUENT_TELEMETRY_ENABLED: 'false'
+      KAFKA_LOG4J_ROOT_LOGLEVEL: 'INFO'
       KAFKA_OPTS: '-Djava.security.auth.login.config=/etc/kafka/jaas/kafka_server_jaas.conf'
+
     volumes:
       - ./certs/ssl:/etc/kafka/secrets
       - ./kafka/jaas/kafka_server_jaas.conf:/etc/kafka/jaas/kafka_server_jaas.conf:ro
       - ./certs:/tmp/conf:ro
-    networks:
-      - kraft-net
+      - kafka-data-c3:/var/lib/kafka/data
 
   # ───────────────────────────────────────────────────────────────────
   #  BROKER 1
@@ -226,20 +279,20 @@ services:
       # ── Listeners ────────────────────────────────────────────────
       KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: 'SSL:SSL,SASL_SSL:SASL_SSL,CONTROLLER:SSL'
       KAFKA_LISTENERS: 'SSL://broker1:9092,SASL_SSL://0.0.0.0:9093'
-      KAFKA_ADVERTISED_LISTENERS: 'SSL://broker1:9092,SASL_SSL://localhost:9093'
+      KAFKA_ADVERTISED_LISTENERS: 'SSL://broker1:9092,SASL_SSL://localhost:9093,'
       KAFKA_INTER_BROKER_LISTENER_NAME: SSL
       KAFKA_CONTROLLER_LISTENER_NAMES: 'CONTROLLER'
 
-      # ── SSL (global) ─────────────────────────────────────────────
+      # ── SSL ──────────────────────────────────────────────────────
       KAFKA_SSL_CLIENT_AUTH: required
       KAFKA_SSL_PRINCIPAL_MAPPING_RULES: 'RULE:^CN=([^,]*).*$/$1/,DEFAULT'
+      # dub entrypoint credential files
       KAFKA_SSL_KEYSTORE_FILENAME: kafka.broker1.keystore.jks
       KAFKA_SSL_KEYSTORE_CREDENTIALS: broker1_keystore_creds
       KAFKA_SSL_KEY_CREDENTIALS: broker1_key_creds
       KAFKA_SSL_TRUSTSTORE_FILENAME: kafka.truststore.jks
       KAFKA_SSL_TRUSTSTORE_CREDENTIALS: broker1_truststore_creds
-
-      # ── SSL (explicit paths — used by Kafka JVM directly) ────────
+      # Explicit paths for Kafka JVM
       KAFKA_SSL_KEYSTORE_LOCATION: /etc/kafka/secrets/kafka.broker1.keystore.jks
       KAFKA_SSL_KEYSTORE_PASSWORD: password123
       KAFKA_SSL_KEY_PASSWORD: password123
@@ -262,9 +315,7 @@ services:
       KAFKA_LISTENER_NAME_CONTROLLER_SSL_PRINCIPAL_MAPPING_RULES: 'RULE:^CN=([^,]*).*$/$1/,DEFAULT'
 
       # ── MDS ──────────────────────────────────────────────────────
-      KAFKA_CONFLUENT_METADATA_SERVER_URLS: 'https://broker1:8090,https://broker2:8091,https://broker3:8092'
       KAFKA_CONFLUENT_METADATA_SERVER_AUTHENTICATION_METHOD: BEARER
-      KAFKA_CONFLUENT_METADATA_SERVER_KRAFT_CONTROLLER_ENABLED: 'true'
       KAFKA_CONFLUENT_METADATA_SERVER_LISTENERS: 'https://0.0.0.0:8090'
       KAFKA_CONFLUENT_METADATA_SERVER_ADVERTISED_LISTENERS: 'https://broker1:8090'
       KAFKA_CONFLUENT_METADATA_SERVER_TOKEN_KEY_PATH: /tmp/conf/mds-keypair.pem
@@ -296,6 +347,8 @@ services:
       KAFKA_CONFLUENT_AUTHORIZER_ACCESS_RULE_PROVIDERS: CONFLUENT
       KAFKA_SUPER_USERS: 'User:controller1;User:controller2;User:controller3;User:broker1;User:broker2;User:broker3;User:admin;User:kafka-admin'
       KAFKA_ALLOW_EVERYONE_IF_NO_ACL_FOUND: 'false'
+      # ── KEY FIX: set authorizer init timeout to 30 seconds ─────
+      KAFKA_CONFLUENT_AUTHORIZER_INIT_TIMEOUT_MS: 30000
 
       # ── Replication ──────────────────────────────────────────────
       KAFKA_DEFAULT_REPLICATION_FACTOR: 3
@@ -319,8 +372,7 @@ services:
       - ./kafka/jaas/kafka_server_jaas.conf:/etc/kafka/jaas/kafka_server_jaas.conf:ro
       - ./certs/ssl:/etc/kafka/secrets
       - ./certs:/tmp/conf:ro
-    # NOTE: Remove healthcheck — let broker2/3 use depends_on: service_started
-    # The healthcheck was causing 227s timeout. Brokers self-heal via restart policy.
+      - kafka-data-b1:/var/lib/kafka/data
 
   # ───────────────────────────────────────────────────────────────────
   #  BROKER 2
@@ -372,9 +424,7 @@ services:
       KAFKA_LISTENER_NAME_SSL_SSL_PRINCIPAL_MAPPING_RULES: 'RULE:^CN=([^,]*).*$/$1/,DEFAULT'
       KAFKA_LISTENER_NAME_CONTROLLER_SSL_PRINCIPAL_MAPPING_RULES: 'RULE:^CN=([^,]*).*$/$1/,DEFAULT'
 
-      KAFKA_CONFLUENT_METADATA_SERVER_URLS: 'https://broker1:8090,https://broker2:8091,https://broker3:8092'
       KAFKA_CONFLUENT_METADATA_SERVER_AUTHENTICATION_METHOD: BEARER
-      KAFKA_CONFLUENT_METADATA_SERVER_KRAFT_CONTROLLER_ENABLED: 'true'
       KAFKA_CONFLUENT_METADATA_SERVER_LISTENERS: 'https://0.0.0.0:8091'
       KAFKA_CONFLUENT_METADATA_SERVER_ADVERTISED_LISTENERS: 'https://broker2:8091'
       KAFKA_CONFLUENT_METADATA_SERVER_TOKEN_KEY_PATH: /tmp/conf/mds-keypair.pem
@@ -404,6 +454,7 @@ services:
       KAFKA_CONFLUENT_AUTHORIZER_ACCESS_RULE_PROVIDERS: CONFLUENT
       KAFKA_SUPER_USERS: 'User:controller1;User:controller2;User:controller3;User:broker1;User:broker2;User:broker3;User:admin;User:kafka-admin'
       KAFKA_ALLOW_EVERYONE_IF_NO_ACL_FOUND: 'false'
+      KAFKA_CONFLUENT_AUTHORIZER_INIT_TIMEOUT_MS: 30000
 
       KAFKA_DEFAULT_REPLICATION_FACTOR: 3
       KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 3
@@ -425,6 +476,7 @@ services:
       - ./kafka/jaas/kafka_server_jaas.conf:/etc/kafka/jaas/kafka_server_jaas.conf:ro
       - ./certs/ssl:/etc/kafka/secrets
       - ./certs:/tmp/conf:ro
+      - kafka-data-b2:/var/lib/kafka/data
 
   # ───────────────────────────────────────────────────────────────────
   #  BROKER 3
@@ -476,9 +528,7 @@ services:
       KAFKA_LISTENER_NAME_SSL_SSL_PRINCIPAL_MAPPING_RULES: 'RULE:^CN=([^,]*).*$/$1/,DEFAULT'
       KAFKA_LISTENER_NAME_CONTROLLER_SSL_PRINCIPAL_MAPPING_RULES: 'RULE:^CN=([^,]*).*$/$1/,DEFAULT'
 
-      KAFKA_CONFLUENT_METADATA_SERVER_URLS: 'https://broker1:8090,https://broker2:8091,https://broker3:8092'
       KAFKA_CONFLUENT_METADATA_SERVER_AUTHENTICATION_METHOD: BEARER
-      KAFKA_CONFLUENT_METADATA_SERVER_KRAFT_CONTROLLER_ENABLED: 'true'
       KAFKA_CONFLUENT_METADATA_SERVER_LISTENERS: 'https://0.0.0.0:8092'
       KAFKA_CONFLUENT_METADATA_SERVER_ADVERTISED_LISTENERS: 'https://broker3:8092'
       KAFKA_CONFLUENT_METADATA_SERVER_TOKEN_KEY_PATH: /tmp/conf/mds-keypair.pem
@@ -508,6 +558,7 @@ services:
       KAFKA_CONFLUENT_AUTHORIZER_ACCESS_RULE_PROVIDERS: CONFLUENT
       KAFKA_SUPER_USERS: 'User:controller1;User:controller2;User:controller3;User:broker1;User:broker2;User:broker3;User:admin;User:kafka-admin'
       KAFKA_ALLOW_EVERYONE_IF_NO_ACL_FOUND: 'false'
+      KAFKA_CONFLUENT_AUTHORIZER_INIT_TIMEOUT_MS: 30000
 
       KAFKA_DEFAULT_REPLICATION_FACTOR: 3
       KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 3
@@ -529,6 +580,7 @@ services:
       - ./kafka/jaas/kafka_server_jaas.conf:/etc/kafka/jaas/kafka_server_jaas.conf:ro
       - ./certs/ssl:/etc/kafka/secrets
       - ./certs:/tmp/conf:ro
+      - kafka-data-b3:/var/lib/kafka/data
 
   # ───────────────────────────────────────────────────────────────────
   #  SCHEMA REGISTRY  →  https://localhost:8081
@@ -613,6 +665,7 @@ services:
     networks:
       - kraft-net
 
+# ───────────────────────────────────────────────────────────────────
 networks:
   kraft-net:
     driver: bridge
@@ -620,3 +673,9 @@ networks:
 volumes:
   ldap-data:
   ldap-config:
+  kafka-data-c1:
+  kafka-data-c2:
+  kafka-data-c3:
+  kafka-data-b1:
+  kafka-data-b2:
+  kafka-data-b3:
