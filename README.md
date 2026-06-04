@@ -24,17 +24,33 @@ A production-ready proof-of-concept for Confluent Kafka with KRaft mode, LDAP au
 
 ## Quick Start
 
-### 1. Start Services
+### 1. Generate MDS Token Keys
+MDS requires a key pair to sign and verify bearer tokens.
+```bash
+mkdir -p certs
+openssl genrsa -out certs/mds-keypair.pem 2048
+openssl rsa -in certs/mds-keypair.pem -pubout -out certs/mds-public.pem
+```
+
+### 2. Generate SSL Certificates (mTLS)
+Run the provided script to create the CA, broker/service keystores, and the shared truststore.
+```bash
+chmod +x scripts/generate-certs.sh
+./scripts/generate-certs.sh
+```
+
+### 3. Start the Cluster
 ```bash
 docker-compose up -d
 ```
 
-### 2. Verify Services
+### 4. Wait for MDS to be Ready
+Check the health of the Metadata Service on Broker 1.
 ```bash
-docker-compose ps
+curl -k -u kafka-admin:Admin@1234 https://localhost:8090/v1/metadata/id
 ```
 
-### 3. Assign RBAC Permissions
+### 5. Assign RBAC Permissions
 ```bash
 ./scripts/rbac-assign.sh
 ```
@@ -73,7 +89,8 @@ docker-compose ps
 
 ### Create Topic
 ```bash
-docker exec broker1 kafka-topics --bootstrap-server broker1:9092 \
+docker exec broker1 kafka-topics --bootstrap-server localhost:9093 \
+  --command-config /tmp/kafka-admin.properties \
   --create --topic app-events --partitions 3 --replication-factor 3
 ```
 

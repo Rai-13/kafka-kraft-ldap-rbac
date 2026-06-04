@@ -1,48 +1,38 @@
-# ── Users OU ──
+# ── Organizational Units ──────────────────────────────────────────
 dn: ou=users,dc=company,dc=com
 objectClass: organizationalUnit
 ou: users
 
-# ── Groups OU ──
 dn: ou=groups,dc=company,dc=com
 objectClass: organizationalUnit
 ou: groups
 
-# ── Admin user ──
+# ── Users ─────────────────────────────────────────────────────────
 dn: cn=kafka-admin,ou=users,dc=company,dc=com
 objectClass: inetOrgPerson
+objectClass: organizationalPerson
+objectClass: person
 cn: kafka-admin
 sn: Admin
 mail: kafka-admin@company.com
 userPassword: Admin@1234
 
-# ── Developer user ──
 dn: cn=dev-alice,ou=users,dc=company,dc=com
 objectClass: inetOrgPerson
+objectClass: organizationalPerson
+objectClass: person
 cn: dev-alice
 sn: Alice
 mail: dev-alice@company.com
 userPassword: Dev@1234
 
-# ── Additional developer (optional) ──
-dn: cn=dev-bob,ou=users,dc=company,dc=com
-objectClass: inetOrgPerson
-cn: dev-bob
-sn: Bob
-mail: dev-bob@company.com
-userPassword: DevBob@1234
-
-# ── Admins group ──
+# ── Groups ────────────────────────────────────────────────────────
 dn: cn=kafka-admins,ou=groups,dc=company,dc=com
 objectClass: groupOfNames
 cn: kafka-admins
-description: Kafka Administrators — SystemAdmin role
 member: cn=kafka-admin,ou=users,dc=company,dc=com
 
-# ── Developers group ──
 dn: cn=kafka-developers,ou=groups,dc=company,dc=com
 objectClass: groupOfNames
 cn: kafka-developers
-description: Kafka Developers — DeveloperRead/Write scoped
 member: cn=dev-alice,ou=users,dc=company,dc=com
-member: cn=dev-bob,ou=users,dc=company,dc=com

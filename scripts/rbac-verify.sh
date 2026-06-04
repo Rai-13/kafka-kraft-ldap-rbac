@@ -4,7 +4,9 @@ set -e
 echo "=== RBAC Verification ==="
 
 echo -e "\n1. Super Users (from docker-compose.yml):"  
-echo "   - User:ANONYMOUS"
+echo "   - User:broker1"
+echo "   - User:broker2"
+echo "   - User:broker3"
 echo "   - User:admin"
 echo "   - User:kafka-admin"
 
@@ -13,12 +15,12 @@ echo "   - kafka-admins (members: kafka-admin)"
 echo "   - kafka-developers (members: dev-alice, dev-bob)"
 
 echo -e "\n3. ACLs for Topic:app-events:"
-docker exec broker1 kafka-acls --bootstrap-server broker1:9092 --list --topic app-events 2>/dev/null || echo "   No ACLs found"
+docker exec broker1 kafka-acls --bootstrap-server localhost:9093 --command-config /tmp/kafka-admin.properties --list --topic app-events || echo "   No ACLs found"
 
 echo -e "\n4. ACLs for ConsumerGroup:app-*:"
-docker exec broker1 kafka-acls --bootstrap-server broker1:9092 --list --group 'app-*' --resource-pattern-type prefixed 2>/dev/null || echo "   No ACLs found"
+docker exec broker1 kafka-acls --bootstrap-server localhost:9093 --command-config /tmp/kafka-admin.properties --list --group 'app-*' --resource-pattern-type prefixed || echo "   No ACLs found"
 
 echo -e "\n5. All ACLs:"
-docker exec broker1 kafka-acls --bootstrap-server broker1:9092 --list 2>/dev/null | grep -E "(principal=|ResourcePattern)" || echo "   No ACLs found"
+docker exec broker1 kafka-acls --bootstrap-server localhost:9093 --command-config /tmp/kafka-admin.properties --list | grep -E "(principal=|ResourcePattern)" || echo "   No ACLs found"
 
 echo -e "\n Verification complete"
