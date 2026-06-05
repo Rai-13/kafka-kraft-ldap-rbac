@@ -39,6 +39,11 @@ Run the provided script to create the CA, broker/service keystores, and the shar
 chmod +x scripts/generate-certs.sh
 ./scripts/generate-certs.sh
 ```
+```bash
+sudo cp certs/ssl/kafka.broker1.keystore.jks certs/ssl/kafka.controller1.keystore.jks
+sudo cp certs/ssl/kafka.broker2.keystore.jks certs/ssl/kafka.controller2.keystore.jks
+sudo cp certs/ssl/kafka.broker3.keystore.jks certs/ssl/kafka.controller3.keystore.jks
+```
 
 ### 3. Start the Cluster
 ```bash

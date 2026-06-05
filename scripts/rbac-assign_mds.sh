@@ -27,34 +27,50 @@ ssl.endpoint.identification.algorithm=
 sasl.jaas.config=org.apache.kafka.common.security.plain.PlainLoginModule required username=\"kafka-admin\" password=\"Admin@1234\";
 EOF"
 
-echo -e "\n3. Assigning SystemAdmin to Group:kafka-admins..."
+echo -e "\n3. Assigning SystemAdmin to Group:kafka-admins (Cluster Role)..."
 curl -sk -u $USER:$PASS -X POST "$MDS/security/1.0/principals/Group:kafka-admins/roles/SystemAdmin" \
   -H "Content-Type: application/json" \
   -d "{\"clusters\":{\"kafka-cluster\":\"$CLUSTER_ID\"}}" | jq .
 
-echo -e "\n4. Granting DeveloperWrite to Group:kafka-developers on Topic:app-events..."
-curl -sk -u $USER:$PASS -X POST "$MDS/security/1.0/principals/Group:kafka-developers/roles/DeveloperWrite" \
+echo -e "\n4. Granting DeveloperWrite to Group:kafka-developers on Topic:app-events (Resource Role)..."
+curl -sk -u $USER:$PASS -X POST "$MDS/security/1.0/principals/Group:kafka-developers/roles/DeveloperWrite/bindings" \
   -H "Content-Type: application/json" \
   -d "{
-        \"clusters\": {\"kafka-cluster\":\"$CLUSTER_ID\"},
         \"scope\": {
-          \"resources\": [
-            {\"resourceType\":\"Topic\", \"name\":\"app-events\", \"patternType\":\"LITERAL\"}
-          ]
-        }
+          \"clusters\": {
+            \"kafka-cluster\": \"$CLUSTER_ID\"
+          }
+        },
+        \"resourcePatterns\": [
+          {
+            \"resourceType\": \"Topic\",
+            \"name\": \"app-events\",
+            \"patternType\": \"LITERAL\"
+          }
+        ]
       }" | jq .
 
-echo -e "\n5. Granting DeveloperRead to Group:kafka-developers on Topic:app-events and Consumer Groups (app-*)..."
-curl -sk -u $USER:$PASS -X POST "$MDS/security/1.0/principals/Group:kafka-developers/roles/DeveloperRead" \
+echo -e "\n5. Granting DeveloperRead to Group:kafka-developers on Topic and Consumer Groups (Resource Role)..."
+curl -sk -u $USER:$PASS -X POST "$MDS/security/1.0/principals/Group:kafka-developers/roles/DeveloperRead/bindings" \
   -H "Content-Type: application/json" \
   -d "{
-        \"clusters\": {\"kafka-cluster\":\"$CLUSTER_ID\"},
         \"scope\": {
-          \"resources\": [
-            {\"resourceType\":\"Topic\", \"name\":\"app-events\", \"patternType\":\"LITERAL\"},
-            {\"resourceType\":\"Group\", \"name\":\"app-*\", \"patternType\":\"PREFIXED\"}
-          ]
-        }
+          \"clusters\": {
+            \"kafka-cluster\": \"$CLUSTER_ID\"
+          }
+        },
+        \"resourcePatterns\": [
+          {
+            \"resourceType\": \"Topic\",
+            \"name\": \"app-events\",
+            \"patternType\": \"LITERAL\"
+          },
+          {
+            \"resourceType\": \"Group\",
+            \"name\": \"app-\",
+            \"patternType\": \"PREFIXED\"
+          }
+        ]
       }" | jq .
 
 echo -e "\n Done"
